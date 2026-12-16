@@ -1,0 +1,93 @@
+name: VoiceTut generate script
+on:
+  workflow_dispatch:
+    inputs:
+      script_path:
+        description: Path to script txt in repo
+        required: true
+      output_name:
+        description: Output base name
+        required: true
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PIP_NO_CACHE_DIR: "1"
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      SCRIPT_PATH: ${{ inputs.script_path }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and VoiceTut-TTS
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "omnivoice @ git+https://github.com/k2-fsa/OmniVoice.git"
+          python -m pip install -e . --no-deps
+      - name: Generate voiceover sentence by sentence
+        run: |
+          mkdir -p output
+          cat > generate_script.py <<'PY'
+          import json, os, re, time
+          from pathlib import Path
+          import numpy as np
+          import soundfile as sf
+          import torch
+          torch.set_num_threads(4)
+          try:
+              torch.set_num_interop_threads(1)
+          except RuntimeError:
+              pass
+          from voicetut_tts import VoiceTutTTS
+          text = Path(os.environ["SCRIPT_PATH"]).read_text(encoding="utf-8")
+          chunks = [s.strip() for s in re.split(r"(?<=[.!؟?])\s+|\n+", text) if s.strip()]
+          print(f"CHUNKS={len(chunks)}", flush=True)
+          started = time.perf_counter()
+          tts = VoiceTutTTS.from_pretrained("mohammedaly22/VoiceTut-TTS", device="cpu", dtype=torch.bfloat16)
+          print(f"MODEL_LOAD_SECONDS={time.perf_counter()-started:.3f}", flush=True)
+          parts, reports, sample_rate = [], [], None
+          for index, chunk in enumerate(chunks, start=1):
+              part_path = Path(f"output/part{index:03d}.wav")
+              t0 = time.perf_counter()
+              tts.synthesize(chunk, speaker="karim", output=str(part_path), num_step=12)
+              audio, sample_rate = sf.read(str(part_path), always_2d=False)
+              if audio.ndim > 1:
+                  audio = audio.mean(axis=1)
+              audio = audio.astype(np.float32)
+              parts.append(audio)
+              reports.append({"chunk": chunk, "audio_duration_seconds": round(len(audio)/sample_rate, 3), "generation_seconds": round(time.perf_counter()-t0, 3)})
+              print(f"CHUNK_{index}/{len(chunks)} audio={len(audio)/sample_rate:.2f}s", flush=True)
+          silence = np.zeros(int(sample_rate * 0.25), dtype=np.float32)
+          sequence = []
+          for i, part in enumerate(parts):
+              if i:
+                  sequence.append(silence)
+              sequence.append(part)
+          combined = np.concatenate(sequence)
+          out = Path(f"output/{os.environ['OUTPUT_NAME']}.wav")
+          sf.write(str(out), combined, sample_rate)
+          info = sf.info(str(out))
+          report = {"speaker": "karim", "voice_type": "built-in speaker, no cloning", "chunks": len(chunks), "audio_duration_seconds": round(info.duration, 3), "sample_rate": info.samplerate, "parts": reports}
+          Path("output/generation_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+          Path(f"output/{os.environ['OUTPUT_NAME']}.txt").write_text(text, encoding="utf-8")
+          print(json.dumps({k: v for k, v in report.items() if k != "parts"}, ensure_ascii=False), flush=True)
+          PY
+          python generate_script.py
+          ls -lh output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.output_name }}
+          path: output/
+          retention-days: 30
+          if-no-files-found: warn
