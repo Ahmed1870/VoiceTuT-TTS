@@ -1,0 +1,91 @@
+name: VoiceTut Egyptian sample
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PIP_NO_CACHE_DIR: "1"
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and VoiceTut-TTS
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "omnivoice @ git+https://github.com/k2-fsa/OmniVoice.git"
+          python -m pip install -e . --no-deps
+          python -c "import torch; print('torch', torch.__version__, 'threads', torch.get_num_threads())"
+          nproc; free -h; df -h .
+      - name: Generate Egyptian voiceover sample
+        run: |
+          mkdir -p output
+          cat > generate_sample.py <<'PY'
+          import json
+          import time
+          from pathlib import Path
+
+          import soundfile as sf
+          import torch
+          from voicetut_tts import VoiceTutTTS
+
+          text = "أهلًا بيكم في منظومة. النهاردة هنتكلم عن رقم واحد ممكن يغير قرارك كله، وهنشوف إزاي تحليل البيانات بيخليك تشوف الصورة قبل ما تدفع تمن الغلطة."
+          out = Path("output/voicetut_egyptian_sample.wav")
+          out.parent.mkdir(parents=True, exist_ok=True)
+
+          started = time.perf_counter()
+          tts = VoiceTutTTS.from_pretrained(
+              "mohammedaly22/VoiceTut-TTS", device="cpu", dtype=torch.float32
+          )
+          loaded = time.perf_counter()
+          print(f"MODEL_LOAD_SECONDS={loaded - started:.3f}", flush=True)
+
+          result = tts.synthesize(
+              text, speaker="karim", output=str(out), num_step=16
+          )
+          finished = time.perf_counter()
+          print(f"GENERATION_SECONDS={finished - loaded:.3f}", flush=True)
+          print(f"RESULT={result}", flush=True)
+
+          info = sf.info(str(out))
+          report = {
+              "text": text,
+              "speaker": "karim",
+              "voice_type": "built-in speaker, no cloning",
+              "device": "cpu",
+              "dtype": "float32",
+              "num_step": 16,
+              "model_load_seconds": round(loaded - started, 3),
+              "generation_seconds": round(finished - loaded, 3),
+              "load_plus_generation_seconds": round(finished - started, 3),
+              "audio_duration_seconds": round(info.duration, 3),
+              "sample_rate": info.samplerate,
+              "channels": info.channels,
+              "file": str(out),
+              "file_size_bytes": out.stat().st_size,
+          }
+          Path("output/generation_report.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+          PY
+          python generate_sample.py
+          ls -lh output
+      - name: Upload sample
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicetut-egyptian-sample
+          path: output/
+          retention-days: 90
+          if-no-files-found: error
