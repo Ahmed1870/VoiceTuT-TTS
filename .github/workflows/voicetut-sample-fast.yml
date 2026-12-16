@@ -1,0 +1,150 @@
+name: VoiceTut Egyptian sample fast
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PIP_NO_CACHE_DIR: "1"
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and VoiceTut-TTS
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "omnivoice @ git+https://github.com/k2-fsa/OmniVoice.git"
+          python -m pip install -e . --no-deps
+          lscpu | grep -E 'Model name|^CPU\(s\):' || true
+      - name: Generate Egyptian voiceover sample fast
+        run: |
+          mkdir -p output
+          cat > generate_sample.py <<'PY'
+          import json
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          import soundfile as sf
+          import torch
+
+          torch.set_num_threads(4)
+          try:
+              torch.set_num_interop_threads(1)
+          except RuntimeError:
+              pass
+          print(f"TORCH_THREADS={torch.get_num_threads()}", flush=True)
+
+          from voicetut_tts import VoiceTutTTS
+
+          chunks = [
+              "أهلًا بيكم في منظومة.",
+              "النهاردة هنتكلم عن رقم واحد ممكن يغير قرارك كله،",
+              "وهنشوف إزاي تحليل البيانات بيخليك تشوف الصورة",
+              "قبل ما تدفع تمن الغلطة.",
+          ]
+          text = "أهلًا بيكم في منظومة. النهاردة هنتكلم عن رقم واحد ممكن يغير قرارك كله، وهنشوف إزاي تحليل البيانات بيخليك تشوف الصورة قبل ما تدفع تمن الغلطة."
+          out = Path("output/voicetut_egyptian_sample.wav")
+          out.parent.mkdir(parents=True, exist_ok=True)
+
+          started = time.perf_counter()
+          tts = VoiceTutTTS.from_pretrained(
+              "mohammedaly22/VoiceTut-TTS", device="cpu", dtype=torch.bfloat16
+          )
+          loaded = time.perf_counter()
+          print(f"MODEL_LOAD_SECONDS={loaded - started:.3f}", flush=True)
+
+          parts = []
+          part_reports = []
+          sample_rate = None
+          for index, chunk in enumerate(chunks, start=1):
+              part_path = Path(f"output/part{index}.wav")
+              part_started = time.perf_counter()
+              print(f"CHUNK_{index}_START chars={len(chunk)}", flush=True)
+              tts.synthesize(chunk, speaker="karim", output=str(part_path), num_step=12)
+              part_finished = time.perf_counter()
+              audio, sample_rate = sf.read(str(part_path), always_2d=False)
+              if audio.ndim > 1:
+                  audio = audio.mean(axis=1)
+              audio = audio.astype(np.float32)
+              parts.append(audio)
+              part_seconds = part_finished - part_started
+              peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+              rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+              print(
+                  f"CHUNK_{index}_SECONDS={part_seconds:.3f} "
+                  f"audio_seconds={len(audio) / sample_rate:.3f} peak={peak:.4f} rms={rms:.4f}",
+                  flush=True,
+              )
+              part_reports.append(
+                  {
+                      "chunk": chunk,
+                      "generation_seconds": round(part_seconds, 3),
+                      "audio_duration_seconds": round(len(audio) / sample_rate, 3),
+                      "peak": round(peak, 4),
+                      "rms": round(rms, 4),
+                      "file": str(part_path),
+                  }
+              )
+
+          finished = time.perf_counter()
+          silence = np.zeros(int(sample_rate * 0.18), dtype=np.float32)
+          sequence = []
+          for i, part in enumerate(parts):
+              if i:
+                  sequence.append(silence)
+              sequence.append(part)
+          combined = np.concatenate(sequence)
+          sf.write(str(out), combined, sample_rate)
+
+          info = sf.info(str(out))
+          peak = float(np.max(np.abs(combined))) if len(combined) else 0.0
+          rms = float(np.sqrt(np.mean(np.square(combined)))) if len(combined) else 0.0
+          report = {
+              "text": text,
+              "speaker": "karim",
+              "voice_type": "built-in speaker, no cloning",
+              "device": "cpu",
+              "dtype": "bfloat16",
+              "torch_threads": torch.get_num_threads(),
+              "num_step": 12,
+              "model_load_seconds": round(loaded - started, 3),
+              "generation_seconds": round(finished - loaded, 3),
+              "load_plus_generation_seconds": round(finished - started, 3),
+              "parts": part_reports,
+              "audio_duration_seconds": round(info.duration, 3),
+              "sample_rate": info.samplerate,
+              "channels": info.channels,
+              "peak": round(peak, 4),
+              "rms": round(rms, 4),
+              "file": str(out),
+              "file_size_bytes": out.stat().st_size,
+          }
+          Path("output/generation_report.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+          PY
+          python generate_sample.py
+          ls -lh output
+      - name: Upload sample
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicetut-egyptian-sample-fast
+          path: output/
+          retention-days: 90
+          if-no-files-found: warn
